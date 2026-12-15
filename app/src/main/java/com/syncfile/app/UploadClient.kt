@@ -24,8 +24,8 @@ class UploadClient(baseUrlIn: String, private val token: String?) {
 
     private fun open(path: String): HttpURLConnection {
         val conn = URL(baseUrl + path).openConnection() as HttpURLConnection
-        conn.connectTimeout = 10_000
-        conn.readTimeout = 60_000
+        conn.connectTimeout = CONNECT_TIMEOUT
+        conn.readTimeout = READ_TIMEOUT
         if (!token.isNullOrBlank()) conn.setRequestProperty("X-Token", token)
         return conn
     }
@@ -34,14 +34,32 @@ class UploadClient(baseUrlIn: String, private val token: String?) {
     @Throws(IOException::class)
     fun check(relPath: String, size: Long, mtime: Long): CheckResult {
         val body = JSONObject().put("path", relPath).put("size", size).put("mtime", mtime)
+        return postCheck(body, CONNECT_TIMEOUT)
+    }
+
+    /** 探测服务器是否连通（复用 /check，旧版服务器无需升级；3 秒连接超时、5 秒读超时，快速失败） */
+    @Throws(IOException::class)
+    fun ping(): CheckResult {
+        val body = JSONObject().put("path", PROBE_PATH).put("size", 0).put("mtime", 0)
+        return postCheck(body, PING_TIMEOUT, readTimeoutMs = PING_READ_TIMEOUT)
+    }
+
+    /** 发送 /check 请求并解析响应；401 视为令牌错误。连接、读取超时由调用方指定（覆盖 open() 的默认值） */
+    @Throws(IOException::class)
+    private fun postCheck(
+        body: JSONObject, connectTimeoutMs: Int, readTimeoutMs: Int = READ_TIMEOUT
+    ): CheckResult {
         val conn = open("/check")
         try {
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
             conn.requestMethod = "POST"
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.setFixedLengthStreamingMode(body.toString().toByteArray(Charsets.UTF_8).size)
             conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
+            if (code == 401) throw IOException("令牌错误，请检查访问令牌")
             if (code != 200) throw IOException("check 失败: HTTP $code ${readError(conn)}")
             val text = conn.inputStream.bufferedReader().use { it.readText() }
             val obj = JSONObject(text)
@@ -78,5 +96,15 @@ class UploadClient(baseUrlIn: String, private val token: String?) {
 
     companion object {
         private const val TAG = "UploadClient"
+        /** 普通请求的连接超时（毫秒） */
+        private const val CONNECT_TIMEOUT = 10_000
+        /** 普通请求的读超时（毫秒） */
+        private const val READ_TIMEOUT = 60_000
+        /** 探测服务器连通性的连接超时（毫秒），快速失败 */
+        private const val PING_TIMEOUT = 3_000
+        /** 探测服务器连通性的读超时（毫秒），避免服务器接受连接却不响应时长时间卡住 */
+        private const val PING_READ_TIMEOUT = 5_000
+        /** 探测用的 /check 路径，服务器上不会存在该文件，返回 exists=false 即代表可达 */
+        private const val PROBE_PATH = ".syncfile-ping"
     }
 }

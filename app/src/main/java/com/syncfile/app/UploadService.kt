@@ -84,6 +84,16 @@ class UploadService : Service() {
 
     private suspend fun runSync() {
         try {
+            // 先探测服务器，不通就快速失败，避免白扫一遍
+            SyncState.log("正在检测服务器…")
+            try {
+                client.ping()
+            } catch (e: Exception) {
+                SyncState.log("错误：无法连接服务器 $serverUrl，请检查地址、网络或令牌（${e.message}）")
+                finish("失败")
+                return
+            }
+
             val root = DocumentFile.fromTreeUri(this, treeUri)
             if (root == null || !root.canRead()) {
                 SyncState.log("错误：无法读取所选文件夹，请重新选择")
