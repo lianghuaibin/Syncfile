@@ -69,6 +69,13 @@
             android:inputType="text"
             android:singleLine="true" />
 
+        <CheckBox
+            android:id="@+id/checkFullScan"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="@string/full_scan_label" />
+
         <Button
             android:id="@+id/btnSync"
             android:layout_width="match_parent"

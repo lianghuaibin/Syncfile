@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -42,6 +43,8 @@ class UploadService : Service() {
     private lateinit var client: UploadClient
     /** 服务器上的目标子目录，空字符串表示保存到服务器根目录 */
     private lateinit var targetDir: String
+    private lateinit var serverUrl: String
+    private var fullScan: Boolean = false
 
     private val powerManager: PowerManager?
         get() = getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -60,6 +63,8 @@ class UploadService : Service() {
         val server = intent?.getStringExtra(EXTRA_SERVER) ?: return START_NOT_STICKY
         val token = intent?.getStringExtra(EXTRA_TOKEN)
         targetDir = normalizeTarget(intent?.getStringExtra(EXTRA_TARGET))
+        serverUrl = server
+        fullScan = intent?.getBooleanExtra(EXTRA_FULL_SCAN, false) ?: false
         if (uriString == null) return START_NOT_STICKY
 
         treeUri = Uri.parse(uriString)
@@ -86,11 +91,28 @@ class UploadService : Service() {
                 return
             }
 
+            val cutoff = if (fullScan) 0L else readLastScan(this, treeUri, serverUrl, targetDir)
+            val scanStart = System.currentTimeMillis()
+            if (cutoff > 0) {
+                val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.CHINA)
+                SyncState.log("增量扫描：仅查找 ${fmt.format(cutoff)} 之后修改的文件")
+            } else {
+                SyncState.log("全量扫描")
+            }
+
             SyncState.log("正在扫描文件列表…")
             val files = ArrayList<Pair<DocumentFile, String>>() // (文件, 相对路径)
-            collectFiles(root, "", files)
+            collectFiles(root, "", cutoff, files)
             if (files.isEmpty()) {
-                SyncState.log("所选文件夹为空，无事可做")
+                SyncState.log(
+                    if (cutoff > 0) "没有新增或修改的文件，无事可做" else "所选文件夹为空，无事可做"
+                )
+                // 未取消说明收集完整，同样推进扫描时间（取消时列表不完整，不能推进）
+                // 存储值比扫描开始时刻早 5 秒：SAF/SD 卡的修改时间精度可能截断到秒，
+                // 且时钟可能回拨，留 5 秒余量，代价只是下次多几次 /check
+                if (!cancelled.get()) {
+                    writeLastScan(this, treeUri, serverUrl, targetDir, scanStart - SCAN_MARGIN_MS)
+                }
                 finish("完成")
                 return
             }
@@ -145,6 +167,16 @@ class UploadService : Service() {
                 "同步$msg：上传 ${files.size - skipped.get() - failed.get()} 个，" +
                     "跳过 ${skipped.get()} 个，失败 ${failed.get()} 个"
             )
+            // 只在完整跑完（未取消且无失败）时推进扫描时间，时间取扫描开始时刻再减 5 秒：
+            // 本次同步期间新改的文件 mtime > scanStart，下次仍会被扫到，不会漏；
+            // SAF/SD 卡的修改时间精度可能截断到秒，且时钟可能回拨，留 5 秒余量，
+            // 代价只是下次多几次 /check（服务器已有的文件会被跳过，不会重复上传）
+            if (!cancelled.get() && failed.get() == 0) {
+                writeLastScan(this, treeUri, serverUrl, targetDir, scanStart - SCAN_MARGIN_MS)
+            }
+            if (!cancelled.get() && failed.get() > 0) {
+                SyncState.log("有失败文件，下次同步仍会从头（上次完整时间）重新扫描")
+            }
             finish(msg)
         } catch (e: Exception) {
             SyncState.log("错误：${e.message}")
@@ -192,15 +224,22 @@ class UploadService : Service() {
         return false
     }
 
-    private fun collectFiles(dir: DocumentFile, prefix: String, out: MutableList<Pair<DocumentFile, String>>) {
+    /** cutoff > 0 时只收集该时间之后修改的文件；拿不到修改时间（lastModified<=0）的文件兜底收集 */
+    private fun collectFiles(
+        dir: DocumentFile, prefix: String, cutoff: Long,
+        out: MutableList<Pair<DocumentFile, String>>
+    ) {
         for (child in dir.listFiles()) {
             if (cancelled.get()) return
             val name = child.name ?: continue
             val path = if (prefix.isEmpty()) name else "$prefix/$name"
             if (child.isDirectory) {
-                collectFiles(child, path, out)
+                collectFiles(child, path, cutoff, out)
             } else {
-                out.add(child to path)
+                val lm = child.lastModified()
+                if (cutoff <= 0 || lm <= 0 || lm > cutoff) {
+                    out.add(child to path)
+                }
             }
         }
     }
@@ -255,20 +294,53 @@ class UploadService : Service() {
         const val EXTRA_TOKEN = "token"
         const val EXTRA_TARGET = "target"
         const val ACTION_STOP = "stop"
+        const val EXTRA_FULL_SCAN = "full_scan"
+        private const val KEY_LAST_SCAN = "last_scan"
 
+        private const val PREFS = "syncfile"
         private const val CHANNEL_ID = "sync"
         private const val NOTIFY_ID = 1
         private const val MAX_RETRIES = 3
 
+        /** 写入 last_scan 时在扫描开始时刻上减去的余量（毫秒），应对 mtime 精度截断和时钟回拨 */
+        private const val SCAN_MARGIN_MS = 5_000L
+
         /** 并发上传的文件数 */
         private const val CONCURRENCY = 4
 
-        fun start(context: Context, uri: Uri, server: String, token: String?, target: String? = null) {
+        /** 组合键：换服务器/目标目录后没有历史时间，自动退回全量扫描 */
+        private fun lastScanKey(uri: Uri, server: String, target: String): String =
+            "$uri|${server.trimEnd('/')}|$target"
+
+        /** 读取上次扫描时间；没有记录（或记录损坏）返回 0（全量） */
+        private fun readLastScan(context: Context, uri: Uri, server: String, target: String): Long {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val obj = runCatching {
+                JSONObject(prefs.getString(KEY_LAST_SCAN, "{}") ?: "{}")
+            }.getOrElse { JSONObject() }
+            return obj.optLong(lastScanKey(uri, server, target), 0L)
+        }
+
+        /** 同步完整跑完后写入扫描时间（调用方已减去余量） */
+        private fun writeLastScan(context: Context, uri: Uri, server: String, target: String, time: Long) {
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val obj = runCatching {
+                JSONObject(prefs.getString(KEY_LAST_SCAN, "{}") ?: "{}")
+            }.getOrElse { JSONObject() }
+            obj.put(lastScanKey(uri, server, target), time)
+            prefs.edit().putString(KEY_LAST_SCAN, obj.toString()).apply()
+        }
+
+        fun start(
+            context: Context, uri: Uri, server: String, token: String?,
+            target: String? = null, fullScan: Boolean = false
+        ) {
             val intent = Intent(context, UploadService::class.java)
                 .putExtra(EXTRA_URI, uri.toString())
                 .putExtra(EXTRA_SERVER, server)
                 .putExtra(EXTRA_TOKEN, token)
                 .putExtra(EXTRA_TARGET, target)
+                .putExtra(EXTRA_FULL_SCAN, fullScan)
             context.startForegroundService(intent)
         }
 

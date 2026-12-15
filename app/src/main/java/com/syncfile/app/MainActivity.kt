@@ -10,11 +10,13 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
@@ -37,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etServer: EditText
     private lateinit var etToken: EditText
     private lateinit var etTarget: EditText
+    private lateinit var checkFullScan: CheckBox
 
     private var treeUri: Uri? = null
 
@@ -60,6 +63,7 @@ class MainActivity : AppCompatActivity() {
         etServer = findViewById(R.id.etServer)
         etToken = findViewById(R.id.etToken)
         etTarget = findViewById(R.id.etTarget)
+        checkFullScan = findViewById(R.id.checkFullScan)
 
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
         prefs.getString(KEY_URI, null)?.let {
@@ -123,7 +127,10 @@ class MainActivity : AppCompatActivity() {
             .putString(KEY_TARGET, etTarget.text.toString().trim())
             .apply()
         saveHistory(uri)
-        UploadService.start(this, uri, server, etToken.text.toString().trim(), etTarget.text.toString().trim())
+        UploadService.start(
+            this, uri, server, etToken.text.toString().trim(),
+            etTarget.text.toString().trim(), checkFullScan.isChecked
+        )
     }
 
     private fun observeState() {
@@ -222,10 +229,7 @@ class MainActivity : AppCompatActivity() {
                 textSize = 15f
                 setPadding(24, 20, 24, 20)
                 setBackgroundResource(R.drawable.log_background)
-                setOnClickListener {
-                    selectFolder(uri)   // 选中该历史文件夹
-                    onSyncClicked()     // 用当前服务器/令牌/目标设置直接开始上传
-                }
+                setOnClickListener { confirmSync(uri, name) }
             }
             val lp = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -233,6 +237,27 @@ class MainActivity : AppCompatActivity() {
             lp.topMargin = (8 * resources.displayMetrics.density).toInt()
             container.addView(tv, lp)
         }
+    }
+
+    /** 点历史文件夹后先确认,再选中并开始上传 */
+    private fun confirmSync(uri: Uri, name: String) {
+        if (SyncState.running.value) {
+            Toast.makeText(this, "正在同步中,请先停止当前同步", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val server = etServer.text.toString().trim()
+        // etTarget 为空时 Service 端会保存到服务器根目录,确认框里如实提示
+        val target = etTarget.text.toString().trim()
+            .ifEmpty { getString(R.string.target_root_hint) }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.confirm_sync_title)
+            .setMessage(getString(R.string.confirm_sync_message, name, server, target))
+            .setPositiveButton(R.string.start_sync) { _, _ ->
+                selectFolder(uri)
+                onSyncClicked()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     /** 选中一个文件夹作为当前同步目标（历史记录点按时调用） */

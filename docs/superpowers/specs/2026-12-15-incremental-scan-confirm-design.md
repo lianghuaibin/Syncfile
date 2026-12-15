@@ -20,7 +20,11 @@ Syncfile 当前每次同步都会全量递归遍历所选文件夹,并对每个�
    - `lastModified() > cutoff` → 收集;
    - `lastModified() <= 0`(SAF 拿不到时间)→ 兜底收集(由现有 `/check` 比对跳过已一致的文件);
    - 目录:一律递归。
-3. **时间更新时机**:扫描开始前记 `scanStart = System.currentTimeMillis()`,**目录收集完成后**才把 `scanStart` 写入 prefs。保证本次同步期间新改的文件(mtime > 上次 cutoff)下次仍会被扫到。
+3. **时间更新时机**:扫描开始前记 `scanStart = System.currentTimeMillis()`,同步**完整跑完(未取消且无失败)**后才写入 prefs,写入的值为 `scanStart - 5 秒`(余量)。理由:
+   - 取消或有失败时不推进,下次仍从旧 cutoff 重扫;已上传成功的文件由 `/check` 比对跳过,不会重复上传;
+   - 本次同步期间新改的文件 mtime > scanStart,下次仍会被扫到;
+   - SAF/SD 卡的修改时间精度可能截断到秒,系统时钟也可能回拨,留 5 秒余量,代价只是下次多几次 `/check`;
+   - `files.isEmpty()` 分支(未取消)同样按此规则写入。
 4. **全量开关**:`etTarget` 与"开始同步"按钮之间加 CheckBox「全量扫描(忽略上次扫描时间)」,默认不勾。勾选时 `cutoff = 0`,但 `last_scan_time` 仍照常更新。通过 Intent extra 传给 `UploadService`。
 5. **日志**:
    - 增量:「增量扫描:仅查找 <格式化时间> 之后修改的文件」;
@@ -48,6 +52,10 @@ Syncfile 当前每次同步都会全量递归遍历所选文件夹,并对每个�
 
 - `app/src/main/java/com/syncfile/app/MainActivity.kt`
 - `app/src/main/res/values/strings.xml`
+
+## 已知局限
+
+通过移动、解压等方式进入目录且保留了旧修改时间的文件,其 mtime 不大于 cutoff,增量扫描不会收集它们,需要勾选「全量扫描」才会上传。界面日志不会提示此类文件。
 
 ## 测试
 
